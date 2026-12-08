@@ -4,7 +4,7 @@ from collections import deque
 from signal_engine import SESSION_OPEN
 
 
-def premium_signals(db, data, settings, start, end, option_type, condition):
+def premium_signals(db, data, settings, start, end, option_type, condition, *, include_non_matches=False):
     source = str(data / "options" / "*" / "candles.parquet")
     minutes = settings.timeframe
     cursor = db.execute("""
@@ -52,6 +52,8 @@ def premium_signals(db, data, settings, start, end, option_type, condition):
                 continue
             sma = rolling / sma_period
             match = ema > sma if condition == "above" else ema < sma
-            if match:
+            if include_non_matches:
+                matches.setdefault(completed, {})[contract] = match
+            elif match:
                 matches.setdefault(completed, set()).add(contract)
     return matches

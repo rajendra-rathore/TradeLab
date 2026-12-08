@@ -2,7 +2,7 @@
 
 from datetime import date, datetime, time, timedelta
 
-from backtest import LOT_SIZE, MINUTE, Position, exit_for_bar
+from backtest import LOT_SIZE, MINUTE, Position, entry_delay_comparison, exit_for_bar
 from signal_engine import SESSION_OPEN
 
 
@@ -17,7 +17,9 @@ def choose_pair(db, path, now, fill_at, spot, next_day):
                max(ticker) FILTER (WHERE option_type = 'CE') AS call_ticker,
                max(ticker) FILTER (WHERE option_type = 'PE') AS put_ticker,
                max(open) FILTER (WHERE option_type = 'CE' AND bar_timestamp = ?) AS call_open,
-               max(open) FILTER (WHERE option_type = 'PE' AND bar_timestamp = ?) AS put_open
+               max(open) FILTER (WHERE option_type = 'PE' AND bar_timestamp = ?) AS put_open,
+               max(open) FILTER (WHERE option_type = 'CE' AND bar_timestamp = ?) AS call_signal,
+               max(open) FILTER (WHERE option_type = 'PE' AND bar_timestamp = ?) AS put_signal
         FROM read_parquet(?)
         WHERE bar_timestamp BETWEEN ? AND ? AND expiry >= ?
           AND option_type IN ('CE', 'PE')
@@ -25,7 +27,7 @@ def choose_pair(db, path, now, fill_at, spot, next_day):
         HAVING count(DISTINCT option_type) FILTER (WHERE bar_timestamp <= ?) = 2
         ORDER BY expiry, abs(strike - ?), strike
         LIMIT 1
-    """, [fill_at, fill_at, str(path), datetime.combine(now.date(), SESSION_OPEN),
+    """, [fill_at, fill_at, now, now, str(path), datetime.combine(now.date(), SESSION_OPEN),
           fill_at, next_day, now, spot]).fetchone()
 
 
@@ -75,22 +77,25 @@ def simulate_straddle(db, data, start, end, lots, *, capital, stop_pct, target_p
         if hold_to_expiry and now.time() == SESSION_CUTOFF:
             minimum_expiry = day + timedelta(days=1)
         pair = choose_pair(db, today_path, signal_at, now, spot, minimum_expiry)
-        if pair is None or any(price is None or price <= 0 for price in pair[4:]):
+        if pair is None or any(price is None or price <= 0 for price in pair[4:6]):
             missing_pair += 1
             continue
-        expiry, strike, call, put, call_open, put_open = pair
+        expiry, strike, call, put, call_open, put_open, call_signal, put_signal = pair
         deadline = (datetime.combine(expiry, SESSION_CUTOFF) if hold_to_expiry
                     else datetime.combine(next_day, next_exit_time))
         exit_reason = "expiry" if hold_to_expiry else "scheduled"
         trade_start = len(trades)
         setups += 1
         active = {}
-        for side, ticker, quote in (("CE", call, call_open), ("PE", put, put_open)):
+        for side, ticker, quote, signal_quote in (
+            ("CE", call, call_open, call_signal), ("PE", put, put_open, put_signal)
+        ):
             premium = quote * (1 - entry_slippage_pct / 100)
             active[ticker] = (side, Position(
                 ticker, expiry, strike, now, premium, spot, signal_at,
                 premium * (1 + stop_pct / 100), premium * (1 - target_pct / 100),
                 quote, last_completed=now, requested_strike=strike, entry_reference_premium=quote,
+                signal_premium=signal_quote if signal_quote and signal_quote > 0 else None,
             ))
 
         holding_paths = [
@@ -116,6 +121,7 @@ def simulate_straddle(db, data, start, end, lots, *, capital, stop_pct, target_p
                 "signal_time": signal_at, "ticker": ticker, "option_type": side, "expiry": expiry,
                 "strike": strike, "requested_strike": strike, "unpriced_strikes": (),
                 "spot_at_entry": spot, "entry_reference_premium": position.entry_reference_premium,
+                **entry_delay_comparison(position),
                 "entry_premium": position.entry_premium, "exit_reference_premium": reference,
                 "exit_premium": fill, "entry_slippage_pct": entry_slippage_pct,
                 "exit_slippage_pct": exit_slippage_pct, "entry_slippage_points": entry_points,
