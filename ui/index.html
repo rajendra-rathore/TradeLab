@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SENSEX Backtester</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/" aria-label="SENSEX Backtester home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>SENSEX <span>Backtester</span></a>
+    <button class="secondary" id="theme" type="button">Light theme</button>
+  </header>
+  <main>
+    <div class="page-title"><div><p class="eyebrow">HISTORICAL SIMULATION</p><h1>Strategy backtest</h1></div><p class="coverage" id="coverage" role="status">Checking market data…</p></div>
+    <div class="workspace">
+      <form id="settings" class="panel settings">
+        <h2>Configuration</h2>
+        <p class="description">Choose the option type and EMA/SMA condition.</p>
+        <fieldset>
+          <legend>Test period</legend>
+          <div class="inputs"><label>Start date<input required type="date" name="start" value="2023-12-04"></label><label>End date<input required type="date" name="end" value="2026-12-03"></label></div>
+        </fieldset>
+        <fieldset>
+          <legend>Spot signal</legend>
+          <label>EMA condition<select name="emaCondition"><option value="below">EMA below SMA</option><option value="above">EMA above SMA</option></select></label>
+          <label>Timeframe (minutes)<input required type="number" name="timeframe" min="1" max="375" value="15" list="intervals"></label>
+          <datalist id="intervals"><option value="1"><option value="3"><option value="5"><option value="15"><option value="30"><option value="60"></datalist>
+          <div class="inputs"><label>EMA period<input required type="number" name="emaPeriod" min="1" max="10000" value="9"></label><label>SMA period<input required type="number" name="smaPeriod" min="1" max="10000" value="26"></label></div>
+        </fieldset>
+        <fieldset>
+          <legend>Position and exits</legend>
+          <label>Option type<select name="optionType"><option value="CE">CALL (CE)</option><option value="PE">PUT (PE)</option></select></label>
+          <div class="inputs"><label>ATM strike offset (pts)<input required type="number" name="strikeOffset" min="-100000" max="100000" step="100" value="-500"></label><label>Lots (20 units each)<input required type="number" name="lots" min="1" max="10000" value="30"></label></div>
+          <div class="inputs"><label>Stop loss (%)<input required type="number" name="stopPct" min="0.01" max="10000" step="0.01" value="40"></label><label>Target (%)<input required type="number" name="targetPct" min="0.01" max="99.99" step="0.01" value="80"></label></div>
+          <label>Entry delay (minutes)<input required type="number" name="entryDelayMinutes" min="0" max="360" step="1" value="0"></label>
+          <label>Stop/target delay after 09:15 (minutes)<input required type="number" name="exitCheckDelayMinutes" min="0" max="360" step="1" value="2"></label>
+          <label>Initial capital (₹)<input required type="number" name="capital" min="1" max="1000000000000" value="5000000"></label>
+        </fieldset>
+        <fieldset>
+          <legend>Slippage</legend>
+          <div class="inputs">
+            <label>Entry slippage (%)<input required type="number" name="entrySlippagePct" min="0" max="99.99" step="0.01" value="0.8"></label>
+            <label>Exit slippage (%)<input required type="number" name="exitSlippagePct" min="0" max="100000" step="0.01" value="0.8"></label>
+          </div>
+        </fieldset>
+        <details><summary>Execution rules</summary><ul><li>One open position and one new trade per day.</li><li>Entries 09:45–15:15 IST. Stop and target checks start after the configured delay and end at 15:15 IST.</li><li>Nearest observed expiry. Expiry exit at 15:15 IST.</li><li>Stop first when both levels are touched after the open.</li></ul></details>
+        <div class="form-actions"><button class="primary" id="run" type="submit" disabled>Run backtest <span aria-hidden="true">→</span></button><button class="secondary" type="reset">Reset</button></div>
+      </form>
+      <section class="results" aria-labelledby="result-title">
+        <header class="results-top"><div><h2 id="result-title">Results</h2><p id="run-status" role="status" aria-live="polite">Set your parameters and run a backtest.</p></div><button class="secondary" id="download" type="button" disabled>Download CSV</button></header>
+        <div class="metrics" aria-label="Backtest metrics">
+          <article class="panel metric"><span>Gross realized P&amp;L</span><strong id="pnl">—</strong></article>
+          <article class="panel metric"><span>Closed trades</span><strong id="count">—</strong></article>
+          <article class="panel metric"><span>Win rate</span><strong id="win">—</strong></article>
+          <article class="panel metric"><span>Max realized drawdown</span><strong id="drawdown">—</strong></article>
+        </div>
+        <section class="panel chart-panel" aria-labelledby="equity-title">
+          <div class="section-head"><div><h2 id="equity-title">Realized equity</h2><p>Starting capital plus P&amp;L from closed trades</p></div><span class="unit">INR</span></div>
+          <div class="chart-wrap"><canvas id="chart" role="img" aria-label="Equity chart. Run a backtest to display results."></canvas><p id="chart-empty" class="chart-empty">The equity curve will appear here.</p></div>
+        </section>
+        <p id="run-notes" class="run-notes" hidden></p>
+        <section class="panel trade-panel" aria-labelledby="trades-title">
+          <div class="section-head"><h2 id="trades-title">Trade log</h2><span id="trade-range" class="unit"></span></div>
+          <div class="table-scroll"><table><thead><tr><th>Entry (IST)</th><th>Exit (IST)</th><th>Contract</th><th>Exit reason</th><th class="numeric">Gross P&amp;L</th></tr></thead><tbody id="trades"><tr><td colspan="5" class="empty-row">Trade fills will appear here after the run.</td></tr></tbody></table></div>
+          <div class="paging"><button id="previous" class="secondary" disabled>Previous</button><button id="next" class="secondary" disabled>Next</button></div>
+        </section>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
