@@ -120,6 +120,24 @@ def run_backtest(raw):
                 option_type=raw.get("optionType", "CE"),
                 ema_condition=raw.get("emaCondition", "below"),
             )
+            add_after_drop = raw.get("addonEnabled", False)
+            if type(add_after_drop) is not bool:
+                raise ValueError("Add-on lots must be enabled or disabled.")
+            if add_after_drop:
+                inputs = {"addonLots": 5, "addonTriggerPct": 30, "addonStopPct": 40, "addonTargetPct": 80} | raw
+                params.update(
+                    addon_lots=number(inputs, "addonLots", 1, 10000, True),
+                    addon_trigger_pct=number(inputs, "addonTriggerPct", 0.01, 99.99),
+                    addon_stop_pct=number(inputs, "addonStopPct", 0.01, 10000),
+                    addon_target_pct=number(inputs, "addonTargetPct", 0.01, 99.99),
+                )
+            enable_confirmation = raw.get("confirmationEnabled", False)
+            if type(enable_confirmation) is not bool:
+                raise ValueError("Timeframe confirmation must be enabled or disabled.")
+            if enable_confirmation:
+                params["confirmation_timeframe"] = number(
+                    {"confirmationTimeframe": 60} | raw, "confirmationTimeframe", 1, 375, True
+                )
             params["premium_mode"] = strategy == "premium"
             trades, summary = simulate(db, DATA, start, end, settings, lots, **params)
         else:

@@ -53,3 +53,7 @@ details{font-size:12px;color:var(--muted);margin:6px 0 17px}summary{cursor:point
 @media(max-width:680px){.chart-config{grid-template-columns:repeat(2,minmax(0,1fr))}.chart-config .primary{grid-column:1/-1}.sensex-canvas{height:300px}}
 @media(min-width:901px){.combined-metrics{grid-template-columns:repeat(5,minmax(0,1fr))}}
 .monthly-average{text-align:right;min-width:0}.monthly-average strong{display:block;font-size:16px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+
+.settings>.addon-settings{grid-column:1/-1}.addon-fields{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin-top:8px}.combined-side .addon-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:680px){.addon-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.timeframe-confirmation{margin:8px 0}.timeframe-confirmation>label+label{display:block;margin-top:8px}

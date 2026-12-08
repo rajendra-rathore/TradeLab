@@ -216,7 +216,7 @@ export default function SensexChart({ coverage, api, runs, theme }) {
             ? 'Markers are from the option-premium strategy. The lines show spot moving averages for reference.'
             : run.summary?.strategy === 'straddle'
               ? 'Markers show the scheduled straddle. The lines show spot moving averages for reference.'
-              : verify ? 'Moving-average settings match the selected backtest.'
+              : verify ? ('Moving-average settings match the primary timeframe.' + (run.summary.confirmation_timeframe ? ' Confirmation also used the current ' + run.summary.confirmation_timeframe + '-minute candle as of each primary close.' : ''))
                 : 'Use the backtest’s timeframe and periods to verify its spot signal.'}</p>
         <div className="chart-legend">
           <span className="chart-ema">EMA {loadedQuery?.ema ?? params.ema}</span>

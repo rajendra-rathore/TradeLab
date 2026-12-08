@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import { MonthlyAverage } from './MonthlyProfit.jsx';
+import AddonSettings, { addonDefaults } from './AddonSettings.jsx';
+import TimeframeConfirmation, { confirmationDefaults } from './TimeframeConfirmation.jsx';
 import YearlyProfit from './YearlyProfit.jsx';
 
 const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
@@ -17,7 +19,7 @@ const fields = [
   ['entryDelayMinutes', 'Entry delay (minutes)', 0, 360, 1],
   ['exitCheckDelayMinutes', 'Stop/target delay after 09:15 (min)', 0, 360, 1],
 ];
-const common = { timeframe: 15, emaPeriod: 9, smaPeriod: 26, lots: 30, capital: 5000000,
+const common = { ...addonDefaults, ...confirmationDefaults, timeframe: 15, emaPeriod: 9, smaPeriod: 26, lots: 30, capital: 5000000,
   stopPct: 40, targetPct: 80, entrySlippagePct: 0.8, exitSlippagePct: 0.8, exitCheckDelayMinutes: 2, reentryOnStop: false, entryDelayMinutes: 0 };
 const defaults = {
   ce: { ...common, emaCondition: 'below', strikeOffset: -500 },
@@ -42,6 +44,8 @@ function Side({ side, settings, set }) {
           onChange={(event) => set({ ...settings, reentryOnStop: event.target.checked })} />
         Re-enter once after stop-loss
       </label>
+      <TimeframeConfirmation config={settings} setConfig={set} />
+      <AddonSettings config={settings} setConfig={set} />
     </fieldset>
   );
 }
@@ -130,7 +134,7 @@ export default function CombinedBacktest({ coverage, api, onChartRuns }) {
   const [data, setData] = useState(null);
   const [status, setStatus] = useState('');
   const serialize = (side) => Object.fromEntries(Object.entries(side).map(([k, v]) =>
-    [k, k === 'emaCondition' || k === 'reentryOnStop' ? v : Number(v)]));
+    [k, k === 'emaCondition' || k === 'reentryOnStop' || k === 'addonEnabled' || k === 'confirmationEnabled' ? v : Number(v)]));
 
   async function run(event) {
     event.preventDefault();

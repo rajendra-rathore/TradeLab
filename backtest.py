@@ -11,6 +11,7 @@ from pathlib import Path
 import duckdb
 
 from premium_signals import premium_signals
+from timeframe_confirmation import timeframe_confirmations
 from signal_engine import SESSION_OPEN, SignalSettings, add_signal_arguments, build_signals, positive_int
 
 
@@ -43,6 +44,7 @@ class Position:
     unpriced_strikes: tuple[int, ...] = ()
     entry_reference_premium: float | None = None
     reentry_from: datetime | None = None
+    signal_premium: float | None = None
 
 
 def exit_for_bar(position, bar, cutoff):
@@ -58,31 +60,49 @@ def exit_for_bar(position, bar, cutoff):
     return None
 
 
-def select_option(chain, bars, spot, strike_offset, day, at_cutoff, *, lock_only=False):
-    """Try ATM plus offset, then walk observed strikes toward ATM."""
+def select_option(chain, option_minutes, now, spot, strike_offset, at_cutoff,
+                  *, eligible_tickers=None):
+    """Walk toward ATM using five consecutive quotes from the same contract."""
     listed = [(expiry, strike, ticker) for ticker, (expiry, strike) in chain.items()
-              if expiry > day or not at_cutoff]
+              if expiry > now.date() or not at_cutoff]
     if not listed:
         return "no_eligible_contract", None
     expiry = min(row[0] for row in listed)
     strikes = {strike: ticker for listed_expiry, strike, ticker in listed if listed_expiry == expiry}
     atm = min(strikes, key=lambda strike: (abs(strike - spot), strike))
     requested = atm + strike_offset
-    if lock_only:
-        ticker = strikes.get(requested)
-        return ("queued", (ticker, expiry, requested)) if ticker else ("no_eligible_contract", None)
     low, high = sorted((requested, atm))
     candidates = sorted((strike for strike in strikes if low <= strike <= high),
                         reverse=strike_offset > 0)
+    if eligible_tickers is not None and not any(strikes[strike] in eligible_tickers for strike in candidates):
+        return "no_matching_option_signal", None
+    recent_bars = [option_minutes.get(now - lag * MINUTE, {}) for lag in range(5)]
     unpriced = [requested] if requested not in strikes else []
     for strike in candidates:
         ticker = strikes[strike]
-        bar = bars.get(ticker)
-        if bar is not None and bar[2] > 0:
-            outcome = "entered" if strike == requested else "entered_fallback"
-            return outcome, (ticker, expiry, requested, strike, bar[2], tuple(unpriced))
-        unpriced.append(strike)
+        quotes = [option_open(bars, ticker) for bars in recent_bars]
+        if any(quote is None for quote in quotes):
+            unpriced.append(strike)
+            continue
+        if eligible_tickers is not None and ticker not in eligible_tickers:
+            continue
+        outcome = "entered" if strike == requested else "entered_fallback"
+        return outcome, (ticker, expiry, requested, strike, quotes[0], tuple(unpriced))
     return "missing_option_price", None
+
+
+def option_open(bars, ticker):
+    bar = bars.get(ticker)
+    return bar[2] if bar and bar[2] > 0 else None
+
+
+def entry_delay_comparison(position):
+    reference = position.signal_premium
+    return {
+        "signal_premium": reference,
+        "entry_delay_price_diff": (position.entry_reference_premium - reference
+                                   if reference is not None else None),
+    }
 
 
 def matches_signal(signal, ema_condition):
@@ -107,7 +127,8 @@ def reentry_touched(position, bar, at_cutoff):
 
 
 
-def open_position(fill, when, spot, signal_time, entry_rate, stop_pct, target_pct):
+def open_position(fill, when, spot, signal_time, entry_rate, stop_pct, target_pct, *,
+                  signal_premium=None):
     ticker, expiry, original, strike, reference, unpriced = fill
     premium = reference - reference * entry_rate
     return Position(
@@ -115,6 +136,7 @@ def open_position(fill, when, spot, signal_time, entry_rate, stop_pct, target_pc
         premium * (1 + stop_pct / 100), premium * (1 - target_pct / 100),
         reference, requested_strike=original, unpriced_strikes=unpriced,
         entry_reference_premium=reference,
+        signal_premium=reference if when == signal_time else signal_premium,
     )
 
 
@@ -123,7 +145,7 @@ def simulate(db, data, start, end, settings, lots, *, capital=CAPITAL,
              strike_offset=None, stop_pct=40, target_pct=DEFAULT_TARGET_PCT, option_type="CE", ema_condition="below",
              entry_slippage_pct=DEFAULT_SLIPPAGE_PCT, exit_slippage_pct=DEFAULT_SLIPPAGE_PCT,
              exit_check_delay_minutes=DEFAULT_EXIT_CHECK_DELAY, premium_mode=False, reentry_on_stop=False,
-             entry_delay_minutes=0):
+             entry_delay_minutes=0, addon_lots=0, addon_trigger_pct=30, addon_stop_pct=40, addon_target_pct=80, confirmation_timeframe=None):
     if type(entry_delay_minutes) is not int or not 0 <= entry_delay_minutes <= MAX_EXIT_CHECK_DELAY:
         raise ValueError(f"Entry delay must be a whole number from 0 to {MAX_EXIT_CHECK_DELAY} minutes.")
     if type(exit_check_delay_minutes) is not int or not 0 <= exit_check_delay_minutes <= MAX_EXIT_CHECK_DELAY:
@@ -139,9 +161,22 @@ def simulate(db, data, start, end, settings, lots, *, capital=CAPITAL,
     entry_rate = entry_slippage_pct / 100
     exit_rate = exit_slippage_pct / 100
     option_signals = premium_signals(db, data, settings, start, end, option_type, ema_condition) if premium_mode else {}
+    confirmation_settings = None
+    if confirmation_timeframe is not None:
+        if type(confirmation_timeframe) is not int or confirmation_timeframe == settings.timeframe:
+            raise ValueError("Confirmation timeframe must be a different whole-minute interval.")
+        confirmation_settings = replace(settings, timeframe=confirmation_timeframe)
+    confirmations = (
+        timeframe_confirmations(db, data, confirmation_settings, settings.timeframe,
+                                start, end, ema_condition, option_type if premium_mode else None)
+        if confirmation_settings else {}
+    )
     signals = defaultdict(dict)
-    for signal in (() if premium_mode else build_signals(db, data, settings, end)):
-        if matches_signal(signal, ema_condition):
+    primary = () if premium_mode else build_signals(db, data, settings, end)
+    for signal in primary:
+        if matches_signal(signal, ema_condition) and (
+            not confirmation_settings or signal.completed_at in confirmations
+        ):
             signals[signal.start.date()][signal.completed_at] = signal
     spot_days = defaultdict(dict)
     for ts, close in db.execute("""
@@ -159,12 +194,15 @@ def simulate(db, data, start, end, settings, lots, *, capital=CAPITAL,
     position = None
     pending_reentry = None
     reentries_taken = 0
+    addon = None
+    last_addon_signal = None
+    addons_taken = 0
     missing_active_minutes = 0
     for day, spot in sorted(spot_days.items()):
         if pending_reentry and pending_reentry.expiry < day:
             pending_reentry = None
         day_signals = signals[day]
-        if not premium_mode and position is None and pending_reentry is None and not any(s.completed_at.time() <= CUTOFF
+        if not premium_mode and position is None and addon is None and pending_reentry is None and not any(s.completed_at.time() <= CUTOFF
                                        for s in day_signals.values()):
             continue
         path = data / "options" / f"date={day}" / "candles.parquet"
@@ -187,19 +225,24 @@ def simulate(db, data, start, end, settings, lots, *, capital=CAPITAL,
             bars = option_minutes.get(now, {})
             chain.update({ticker: row[:2] for ticker, row in bars.items()})
             completed_signal = day_signals.get(now)
-            premium_contract = None
+            premium_selection = None
             previous_spot = spot.get(now - MINUTE)
             if premium_mode and now in option_signals and previous_spot is not None:
-                _, premium_contract = select_option(chain, bars, previous_spot, strike_offset,
-                                                    day, now == cutoff, lock_only=True)
-                if premium_contract and premium_contract[0] not in option_signals[now]:
-                    premium_contract = None
-                if premium_contract:
+                eligible = option_signals[now]
+                if confirmation_settings:
+                    eligible = eligible.intersection(confirmations.get(now, ()))
+                premium_selection = select_option(
+                    chain, option_minutes, now, previous_spot, strike_offset, now == cutoff,
+                    eligible_tickers=eligible,
+                )
+                if premium_selection[0] in ("no_matching_option_signal", "no_eligible_contract"):
+                    premium_selection = None
+                else:
                     signals_generated += 1
-            is_entry_signal = bool((completed_signal or premium_contract)
+            is_entry_signal = bool((completed_signal or premium_selection)
                                    and FIRST_ENTRY <= clock <= CUTOFF)
             reentered_this_minute = False
-            if pending_reentry and FIRST_ENTRY <= clock <= CUTOFF:
+            if pending_reentry and addon is None and FIRST_ENTRY <= clock <= CUTOFF:
                 if day == pending_reentry.expiry and now == cutoff:
                     pending_reentry = None
                 elif reentry_touched(pending_reentry, bars.get(pending_reentry.ticker), now == cutoff):
@@ -207,7 +250,7 @@ def simulate(db, data, start, end, settings, lots, *, capital=CAPITAL,
                         pending_reentry, entry_time=now, spot=previous_spot,
                         last_close=pending_reentry.entry_reference_premium, last_completed=None,
                         requested_strike=pending_reentry.strike, unpriced_strikes=(),
-                        reentry_from=pending_reentry.entry_time,
+                        reentry_from=pending_reentry.entry_time, signal_premium=None,
                     )
                     pending_reentry = None
                     reentered_this_minute = True
@@ -215,20 +258,22 @@ def simulate(db, data, start, end, settings, lots, *, capital=CAPITAL,
                     entries_taken += 1
                     reentries_taken += 1
             if pending_entry and pending_entry[0] == now:
-                _, (ticker, expiry, strike), signal_time, signal_spot = pending_entry
+                _, signal_fill, signal_time, signal_spot, entry_outcome = pending_entry
+                ticker, expiry, requested, strike, signal_premium, unpriced = signal_fill
                 pending_entry = None
                 bar = bars.get(ticker)
                 if bar and bar[2] > 0:
-                    fill = ticker, expiry, strike, strike, bar[2], ()
-                    position = open_position(fill, now, signal_spot, signal_time, entry_rate, stop_pct, target_pct)
+                    fill = ticker, expiry, requested, strike, bar[2], unpriced
+                    position = open_position(fill, now, signal_spot, signal_time, entry_rate,
+                                             stop_pct, target_pct, signal_premium=signal_premium)
                     entered_today = True
                     entries_taken += 1
-                    signal_outcomes["entered"] += 1
+                    signal_outcomes[entry_outcome] += 1
                 else:
                     signal_outcomes["missing_option_price"] += 1
             outcome = None
             if is_entry_signal:
-                if position is not None:
+                if position is not None or addon is not None:
                     outcome = "position_open"
                 elif pending_reentry is not None:
                     outcome = "waiting_for_reentry"
@@ -238,86 +283,92 @@ def simulate(db, data, start, end, settings, lots, *, capital=CAPITAL,
                     outcome = "daily_limit"
                 else:
                     outcome = "no_spot_price"
-            if is_entry_signal and outcome == "no_spot_price":
-                previous_spot = spot.get(now - MINUTE)
-                if previous_spot is not None:
+            if is_entry_signal and outcome == "no_spot_price" and previous_spot is not None:
+                outcome, fill = premium_selection or select_option(
+                    chain, option_minutes, now, previous_spot, strike_offset, now == cutoff,
+                )
+                if fill is not None:
                     if entry_delay_minutes:
                         due = now + entry_delay_minutes * MINUTE
-                        if due > cutoff:
+                        if due > cutoff or (due == cutoff and fill[1] == day):
                             outcome = "delay_beyond_cutoff"
-                        elif premium_contract:
-                            if due == cutoff and premium_contract[1] == day:
-                                outcome = "delay_beyond_cutoff"
-                            else:
-                                pending_entry = due, premium_contract, now, previous_spot
-                                outcome = "queued"
                         else:
-                            outcome, contract = select_option(chain, bars, previous_spot,
-                                                              strike_offset, day, False, lock_only=True)
-                            if contract and due == cutoff and contract[1] == day:
-                                outcome = "delay_beyond_cutoff"
-                            elif contract:
-                                pending_entry = due, contract, now, previous_spot
-                        fill = None
-                    elif premium_contract:
-                        ticker, expiry, strike = premium_contract
-                        bar = bars.get(ticker)
-                        outcome, fill = ("entered", (ticker, expiry, strike, strike, bar[2], ())) if bar and bar[2] > 0 else ("missing_option_price", None)
+                            pending_entry = due, fill, now, previous_spot, outcome
+                            outcome = "queued"
                     else:
-                        outcome, fill = select_option(chain, bars, previous_spot,
-                                                strike_offset, day, now == cutoff)
-                    if fill is not None:
                         position = open_position(fill, now, previous_spot, now, entry_rate, stop_pct, target_pct)
                         entered_today = True
                         entries_taken += 1
             if is_entry_signal and outcome != "queued":
                 signal_outcomes[outcome] += 1
-            if position is None or clock < first_check or reentered_this_minute:
+            if clock < first_check or reentered_this_minute:
                 continue
 
-            row = bars.get(position.ticker)
-            exit_result = None
-            quote_time = now
-            if row:
-                exit_result = exit_for_bar(position, row[2:], now == cutoff)
-                if now < cutoff:
-                    position.last_close = row[-1]
-                    position.last_completed = now + MINUTE
-            else:
-                missing_active_minutes += 1
-            if exit_result is None and now == cutoff and day >= position.expiry:
+            for is_addon, leg, leg_lots in ((False, position, lots), (True, addon, addon_lots)):
+                if leg is None:
+                    continue
+                row = bars.get(leg.ticker)
+                exit_result = None
+                quote_time = now
                 if row:
-                    exit_result = row[2], "expiry"
+                    exit_result = exit_for_bar(leg, row[2:], now == cutoff)
+                    if now < cutoff:
+                        leg.last_close = row[-1]
+                        leg.last_completed = now + MINUTE
                 else:
-                    exit_result = position.last_close, "expiry_last_observed_proxy"
-                    quote_time = position.last_completed or position.entry_time
-            if exit_result:
-                reference, reason = exit_result
-                entry_points = position.entry_reference_premium * entry_rate
-                exit_points = reference * exit_rate
-                premium = reference + exit_points
-                points = position.entry_premium - premium
-                trades.append({
-                    "entry_time": position.entry_time, "exit_minute": now,
-                    "reentry_from": position.reentry_from,
-                    "exit_quote_time": quote_time, "signal_time": position.signal_time,
-                    "ticker": position.ticker, "option_type": option_type, "expiry": position.expiry,
-                    "strike": position.strike, "requested_strike": position.requested_strike,
-                    "unpriced_strikes": position.unpriced_strikes, "spot_at_entry": position.spot,
-                    "entry_reference_premium": position.entry_reference_premium,
-                    "entry_premium": position.entry_premium,
-                    "exit_reference_premium": reference, "exit_premium": premium,
-                    "entry_slippage_pct": entry_slippage_pct, "exit_slippage_pct": exit_slippage_pct,
-                    "entry_slippage_points": entry_points, "exit_slippage_points": exit_points,
-                    "slippage_cost_inr": (entry_points + exit_points) * lots * LOT_SIZE,
-                    "stop": position.stop, "target": position.target,
-                    "exit_reason": reason, "lots": lots, "lot_size": LOT_SIZE,
-                    "pnl_points": points, "gross_pnl_inr": points * lots * LOT_SIZE,
-                })
-                if (reentry_on_stop and reason in ("stop", "stop_open")
-                        and position.reentry_from is None and (day < position.expiry or now < cutoff)):
-                    pending_reentry = position
-                position = None
+                    missing_active_minutes += 1
+                if exit_result is None and now == cutoff and day >= leg.expiry:
+                    if row:
+                        exit_result = row[2], "expiry"
+                    else:
+                        exit_result = leg.last_close, "expiry_last_observed_proxy"
+                        quote_time = leg.last_completed or leg.entry_time
+                if exit_result:
+                    reference, reason = exit_result
+                    entry_points = leg.entry_reference_premium * entry_rate
+                    exit_points = reference * exit_rate
+                    premium = reference + exit_points
+                    points = leg.entry_premium - premium
+                    trades.append({
+                        "entry_time": leg.entry_time, "exit_minute": now,
+                        "reentry_from": leg.reentry_from,
+                        "addon_entry": is_addon,
+                        "exit_quote_time": quote_time, "signal_time": leg.signal_time,
+                        "ticker": leg.ticker, "option_type": option_type, "expiry": leg.expiry,
+                        "strike": leg.strike, "requested_strike": leg.requested_strike,
+                        "unpriced_strikes": leg.unpriced_strikes, "spot_at_entry": leg.spot,
+                        "entry_reference_premium": leg.entry_reference_premium,
+                        **entry_delay_comparison(leg),
+                        "entry_premium": leg.entry_premium,
+                        "exit_reference_premium": reference, "exit_premium": premium,
+                        "entry_slippage_pct": entry_slippage_pct, "exit_slippage_pct": exit_slippage_pct,
+                        "entry_slippage_points": entry_points, "exit_slippage_points": exit_points,
+                        "slippage_cost_inr": (entry_points + exit_points) * leg_lots * LOT_SIZE,
+                        "stop": leg.stop, "target": leg.target,
+                        "exit_reason": reason, "lots": leg_lots, "lot_size": LOT_SIZE,
+                        "pnl_points": points, "gross_pnl_inr": points * leg_lots * LOT_SIZE,
+                    })
+                    if is_addon:
+                        addon = None
+                    else:
+                        if (reentry_on_stop and reason in ("stop", "stop_open")
+                                and leg.reentry_from is None and (day < leg.expiry or now < cutoff)):
+                            pending_reentry = leg
+                        position = None
+
+            if (addon_lots and position and addon is None and position.reentry_from is None
+                    and position.signal_time != last_addon_signal and position.entry_time < now
+                    and FIRST_ENTRY <= clock < CUTOFF):
+                row = bars.get(position.ticker)
+                trigger = position.entry_premium * (1 - addon_trigger_pct / 100)
+                if row and row[4] <= trigger:
+                    reference = min(row[2], trigger)
+                    if reference > 0:
+                        fill = position.ticker, position.expiry, position.strike, position.strike, reference, ()
+                        addon = open_position(fill, now, previous_spot, position.signal_time,
+                                              entry_rate, addon_stop_pct, addon_target_pct)
+                        last_addon_signal = position.signal_time
+                        addons_taken += 1
 
     equity = peak = capital
     drawdown = 0.0
@@ -333,6 +384,7 @@ def simulate(db, data, start, end, settings, lots, *, capital=CAPITAL,
         "slippage_cost_inr": round(sum(t["slippage_cost_inr"] for t in trades), 2),
         "exit_check_delay_minutes": exit_check_delay_minutes,
         "exit_check_start_ist": first_check.strftime("%H:%M"),
+        "confirmation_timeframe": confirmation_timeframe,
         "signals_generated": signals_generated, "option_type": option_type,
         "ema_condition": ema_condition, "strike_offset": strike_offset,
         "entry_window_signals": sum(signal_outcomes.values()),
@@ -340,6 +392,8 @@ def simulate(db, data, start, end, settings, lots, *, capital=CAPITAL,
         "entries_at_signal": entries_taken - reentries_taken if not entry_delay_minutes else 0,
         "entries_after_delay": entries_taken - reentries_taken if entry_delay_minutes else 0,
         "entry_delay_minutes": entry_delay_minutes,
+        "addons_taken": addons_taken, "addon_lots": addon_lots,
+        "open_addon": asdict(addon) if addon else None,
         "reentries_taken": reentries_taken, "reentry_on_stop": reentry_on_stop,
         "entries_at_requested_strike": signal_outcomes["entered"],
         "entries_using_fallback": signal_outcomes["entered_fallback"],
@@ -400,8 +454,9 @@ def main():
     output = json.dumps(summary, indent=2, default=str)
     (args.output / "summary.json").write_text(output + "\n", encoding="utf-8")
     fields = list(trades[0]) if trades else [
-        "entry_time", "exit_minute", "reentry_from", "exit_quote_time", "signal_time", "ticker", "option_type", "expiry",
-        "strike", "requested_strike", "unpriced_strikes", "spot_at_entry", "entry_reference_premium", "entry_premium",
+        "entry_time", "exit_minute", "reentry_from", "addon_entry", "exit_quote_time", "signal_time", "ticker", "option_type", "expiry",
+        "strike", "requested_strike", "unpriced_strikes", "spot_at_entry", "signal_premium",
+        "entry_reference_premium", "entry_delay_price_diff", "entry_premium",
         "exit_reference_premium", "exit_premium", "entry_slippage_pct", "exit_slippage_pct",
         "entry_slippage_points", "exit_slippage_points",
         "slippage_cost_inr", "stop", "target",

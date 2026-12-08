@@ -5,9 +5,12 @@ import OptionPrices from './OptionPrices.jsx';
 import MonthlyProfit, { monthlyResults } from './MonthlyProfit.jsx';
 import CombinedBacktest from './CombinedBacktest.jsx';
 import SensexChart from './SensexChart.jsx';
+import AddonSettings, { addonDefaults } from './AddonSettings.jsx';
+import TimeframeConfirmation, { confirmationDefaults } from './TimeframeConfirmation.jsx';
 import './style.css';
 
 const defaultSettings = {
+  ...addonDefaults, ...confirmationDefaults,
   strategy: 'single', reentryOnStop: false, entryDelayMinutes: 0, straddleEntryTime: '12:15', straddleExitTime: '12:10', straddleExitMode: 'next_session',
   start: '2023-12-04', end: '2026-12-03', timeframe: 15, emaPeriod: 9,
   smaPeriod: 26, strikeOffset: -500, lots: 30, stopPct: 40, targetPct: 80, capital: 5000000,
@@ -112,6 +115,7 @@ function StrategyForm({ config, setConfig, coverage, busy, onRun }) {
           {input('emaPeriod', 'EMA period', { min: 1, max: 10000 })}
           {input('smaPeriod', 'SMA period', { min: 1, max: 10000 })}
         </div>
+        <TimeframeConfirmation config={config} setConfig={setConfig} />
       </fieldset>
       )}
       <fieldset>
@@ -144,6 +148,7 @@ function StrategyForm({ config, setConfig, coverage, busy, onRun }) {
           onChange={(event) => setConfig({ ...config, reentryOnStop: event.target.checked })} />
         Re-enter once at the original reference premium after a stop-loss
       </label>}
+      {!straddle && <AddonSettings config={config} setConfig={setConfig} />}
       <fieldset>
         <legend>Slippage</legend>
         <div className="inputs">
@@ -286,6 +291,8 @@ function EquityChart({ result, theme }) {
 function TradeLog({ trades, page, setPage, hasRun }) {
   const offset = page * pageSize;
   const rows = trades.slice(offset, offset + pageSize);
+  const delayDifferences = trades.map(trade => trade.entry_delay_price_diff).filter(Number.isFinite);
+  const totalDelayDifference = delayDifferences.reduce((total, difference) => total + difference, 0);
   return (
     <section className="panel trade-panel" aria-labelledby="trades-title">
       <div className="section-head">
@@ -296,13 +303,14 @@ function TradeLog({ trades, page, setPage, hasRun }) {
       </div>
       <div className="table-scroll">
         <table>
-          <thead><tr><th>Entry (IST)</th><th className="numeric" title="Last completed SENSEX spot close used for entry">Entry spot</th><th>Exit (IST)</th><th>Contract</th><th>Exit reason</th><th className="numeric">Entry fill</th><th className="numeric">Exit fill</th><th className="numeric">P&amp;L</th></tr></thead>
+          <thead><tr><th>Entry (IST)</th><th className="numeric" title="Last completed SENSEX spot close used for entry">Entry spot</th><th>Exit (IST)</th><th>Contract</th><th>Exit reason</th><th className="numeric" title="Option open for the filled contract at signal time">Signal premium</th><th className="numeric" title="Entry reference premium minus signal premium, before slippage">Delay difference</th><th className="numeric">Entry fill</th><th className="numeric">Exit fill</th><th className="numeric">P&amp;L</th></tr></thead>
           <tbody>
             {rows.map((trade) => (
               <tr key={trade.entry_time + trade.ticker}>
                 <td>{trade.entry_time.slice(0, 16)}
                   {!trade.reentry_from && trade.signal_time !== trade.entry_time
                     && <small className="unit trade-fallback">Signal {trade.signal_time.slice(11, 16)}</small>}
+                  {trade.addon_entry && <small className="unit trade-fallback">Add-on · {trade.lots} lots</small>}
                   {trade.reentry_from && <small className="unit trade-fallback" title={'Original entry ' + trade.reentry_from}>
                     After stop-loss
                   </small>}
@@ -315,6 +323,9 @@ function TradeLog({ trades, page, setPage, hasRun }) {
                   </small>}
                 </td>
                 <td>{reasons[trade.exit_reason] || trade.exit_reason}</td>
+                <td className="numeric">{trade.signal_premium == null ? 'N/A' : price.format(trade.signal_premium)}</td>
+                <td className="numeric">{trade.entry_delay_price_diff == null ? 'N/A'
+                  : (trade.entry_delay_price_diff > 0 ? '+' : '') + price.format(trade.entry_delay_price_diff)}</td>
                 <td className="numeric">
                   {trade.entry_premium == null ? '—' : price.format(trade.entry_premium)}
                   {trade.entry_slippage_points > 0 && <small className="unit trade-fallback">
@@ -332,10 +343,18 @@ function TradeLog({ trades, page, setPage, hasRun }) {
                 </td>
               </tr>
             ))}
-            {!rows.length && <tr><td colSpan={8} className="empty-row">
+            {!rows.length && <tr><td colSpan={10} className="empty-row">
               {hasRun ? 'No closed trades for this configuration.' : 'Trade fills will appear here after the run.'}
             </td></tr>}
           </tbody>
+          {trades.length > 0 && <tfoot>
+            <tr>
+              <th scope="row" colSpan={6}>Total delay difference (all trades)</th>
+              <td className="numeric"><strong>{delayDifferences.length === 0 ? 'N/A'
+                : (totalDelayDifference > 0 ? '+' : '') + price.format(totalDelayDifference)}</strong></td>
+              <td colSpan={3} />
+            </tr>
+          </tfoot>}
         </table>
       </div>
       <div className="paging">
@@ -383,7 +402,7 @@ function SignalActivity({ summary }) {
         <ul>
           <li>{integer.format(counts.entered)} filled at the selected strike</li>
           <li>{integer.format(counts.entered_fallback)} filled using strike fallback</li>
-          <li>{integer.format(counts.missing_option_price)} lacked a usable option price</li>
+          <li>{integer.format(counts.missing_option_price)} lacked qualifying option prices</li>
           <li>{integer.format(counts.position_open)} had a position already open</li>
           <li>{integer.format(counts.daily_limit)} reached the daily entry limit</li>
           <li>{integer.format(counts.no_eligible_contract)} had no eligible contract</li>
@@ -537,6 +556,9 @@ function Results({ result, theme, page, setPage, status, busy }) {
     ['Win rate', summary?.closed_trades ? (100 * summary.winning_trades / summary.closed_trades).toFixed(1) + '%' : '—'],
   ];
   const notes = ['Realized results include configured slippage. Fees and historical margin are excluded.'];
+  if (summary?.confirmation_timeframe) notes.push('EMA/SMA confirmation used the current ' + summary.confirmation_timeframe + '-minute candle as of each primary candle close.');
+  if (summary && summary.strategy !== 'straddle' && summary.signals_generated != null)
+    notes.push('Strike selection requires an option quote in each of the five minutes ending at the signal.');
   if (summary?.entry_delay_minutes > 0) notes.push('Entry delay ' + summary.entry_delay_minutes + ' min. The strike is locked at the signal time.');
   if (summary?.exit_check_start_ist) {
     notes.push('Stop and target checks start at ' + summary.exit_check_start_ist + ' IST.');
@@ -555,6 +577,8 @@ function Results({ result, theme, page, setPage, status, busy }) {
     if (summary.open_legs?.length) notes.push(summary.open_legs.length + ' legs remained open at the end of the test.');
   }
   if (summary?.pending_reentry) notes.push('Still waiting for a re-entry quote at the end of the run for ' + summary.pending_reentry + '.');
+  if (summary?.addon_lots > 0) notes.push(integer.format(summary.addons_taken) + ' add-on entries of ' + summary.addon_lots + ' lots.');
+  if (summary?.open_addon) notes.push('An add-on remained open at the end of the test.');
   if (summary?.open_position) notes.push('One position remained open at the end of the test.');
   return (
     <section className="results" aria-labelledby="result-title">
@@ -622,7 +646,7 @@ function App() {
       return;
     }
     const settings = Object.fromEntries(Object.entries(config).map(([key, value]) => (
-      [key, ['start', 'end', 'optionType', 'emaCondition', 'strategy', 'reentryOnStop', 'straddleEntryTime', 'straddleExitTime', 'straddleExitMode'].includes(key) ? value : Number(value)]
+      [key, ['start', 'end', 'optionType', 'emaCondition', 'strategy', 'confirmationEnabled', 'reentryOnStop', 'addonEnabled', 'straddleEntryTime', 'straddleExitTime', 'straddleExitMode'].includes(key) ? value : Number(value)]
     )));
     setBusy(true);
     setStatus('Running the selected configuration. Full-history runs may take a minute.');

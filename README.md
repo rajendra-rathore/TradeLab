@@ -222,3 +222,24 @@ Choose **Expiry day at 15:15 IST** to keep remaining legs open through their
 contract expiry. In this mode the nearest eligible expiry can be the entry
 date when the fill is before 15:15. If the test ends before expiry and no
 stop or target closed a leg, it remains open in the summary.
+### Add-on lots after a favorable move
+
+Enable the add-on in a single-option strategy or either side of the combined
+backtest. The default is 5 additional lots after the premium falls 30% from
+the original entry fill, with a separate 40% stop and 80% target. All four
+settings are editable. A later recorded minute can trigger one add-on in the
+same contract while the original position remains open. The original exit
+takes priority if its level also hits in that minute. The added lots are
+monitored from the next bar and appear separately in the trade log.
+
+### Two-timeframe EMA/SMA confirmation
+
+Enable **Confirm on a second timeframe** to evaluate the in-progress
+secondary candle at each primary close, using minute bars available by
+that time. The default confirmation interval is 60 minutes. Both
+timeframes use the configured EMA and SMA periods and direction. Option
+Premium mode checks the same contract on both timeframes. Earlier
+completed secondary candles warm the averages, and the provisional
+close adds a single value to each average. The last secondary candle
+closes at 15:30 IST even if it is shorter than the configured interval.
+Each new session starts a fresh candle at 09:15 IST.
